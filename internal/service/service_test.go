@@ -296,3 +296,95 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 		t.Fatalf("unexpected error: %v", got)
 	}
 }
+
+func TestApplyUserDeltaAddStartsStoppedKernel(t *testing.T) {
+	k := &fakeKernel{running: false}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "hysteria", ServerPort: 8443}
+
+	delta := []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}}
+	s.applyUserDelta(context.Background(), "add", delta)
+
+	if !k.IsRunning() {
+		t.Fatal("expected delta add to start stopped kernel when users arrive")
+	}
+	if k.startCalls != 1 {
+		t.Fatalf("startCalls = %d, want 1", k.startCalls)
+	}
+	if len(s.lastUsers) != 1 || s.lastUsers[0].UUID != "uuid-1" {
+		t.Fatalf("lastUsers = %#v, want added user", s.lastUsers)
+	}
+}
+
+func TestApplyUserDeltaAddRestoresStateWhenStartFails(t *testing.T) {
+	k := &fakeKernel{running: false, startErr: errors.New("bind failed")}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "hysteria", ServerPort: 8443}
+	s.updateUserState([]model.UserSpec{})
+	oldHash := s.lastUserHash
+
+	s.applyUserDelta(context.Background(), "add", []model.UserSpec{{ID: 1, UUID: "uuid-1"}})
+
+	if k.IsRunning() {
+		t.Fatal("kernel should remain stopped when Start fails")
+	}
+	if len(s.lastUsers) != 0 {
+		t.Fatalf("expected lastUsers rollback to empty, got %#v", s.lastUsers)
+	}
+	if s.lastUserHash != oldHash {
+		t.Fatalf("lastUserHash = %q, want restored %q", s.lastUserHash, oldHash)
+	}
+}
+
+func TestApplyPullResultRecoversStoppedKernelWhenUnchanged(t *testing.T) {
+	k := &fakeKernel{running: false}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "hysteria", ServerPort: 8443}
+	s.lastConfigHash = computeConfigHash(s.lastConfig)
+	users := []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
+	s.updateUserState(users)
+
+	s.applyPullResult(context.Background(), pullResult{
+		config:     nil, // hash matched, poll omitted config
+		users:      users,
+		configHash: s.lastConfigHash,
+		userHash:   s.lastUserHash,
+	})
+
+	if !k.IsRunning() {
+		t.Fatal("expected applyPullResult to recover stopped kernel even when config/users hash unchanged")
+	}
+	if k.startCalls != 1 {
+		t.Fatalf("startCalls = %d, want 1", k.startCalls)
+	}
+}
+
+func TestApplyPullResultWithCertChangedReloadsKernel(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "hysteria", ServerPort: 8443}
+	s.lastConfigHash = computeConfigHash(s.lastConfig)
+	users := []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
+	s.updateUserState(users)
+
+	reloadCalls := 0
+	s.kernel = &reloadSpyKernel{fakeKernel: k, onReload: func() { reloadCalls++ }}
+
+	s.applyPullResult(context.Background(), pullResult{certChanged: true})
+
+	if reloadCalls != 1 {
+		t.Fatalf("Reload call count = %d, want 1", reloadCalls)
+	}
+}
+
+type reloadSpyKernel struct {
+	*fakeKernel
+	onReload func()
+}
+
+func (r *reloadSpyKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	if r.onReload != nil {
+		r.onReload()
+	}
+	return r.fakeKernel.Reload(nodeConfig, users, tls)
+}

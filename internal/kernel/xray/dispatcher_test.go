@@ -1,11 +1,18 @@
 package xray
 
 import (
+	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/model"
+	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -231,5 +238,117 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	}
 	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
 		t.Fatal("device slot should be released after writer close")
+	}
+}
+
+func TestLimitDispatcher_ConcurrentLimitedGetConnectionStateAndCheck(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 2}, nil)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ip := "10.0.0." + string(rune('1'+id%3))
+			for i := 0; i < 200; i++ {
+				if !ld.checkDeviceLimit(email, ip, true) {
+					ld.delConn(email, ip)
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_, _ = ld.GetConnectionState()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestLimitDispatcher_DelConnAfterLimitToggle(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+
+	// Connection admitted while unlimited.
+	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+		t.Fatal("unlimited user should be admitted")
+	}
+
+	// Switch user to limited, then close the previously unlimited connection.
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+	ld.delConn(email, "1.1.1.1")
+
+	if v, ok := ld.unlimitedIPs.Load(email); ok {
+		ic := v.(*ipCounter)
+		if got := ic.aliveIPs(); len(got) != 0 {
+			t.Fatalf("expected unlimitedIPs to be cleared after delConn, got %v", got)
+		}
+	}
+
+	// Now admit under limited path, toggle back to unlimited, and verify cleanup in limitedIPs.
+	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+		t.Fatal("first limited IP should be admitted")
+	}
+	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.delConn(email, "2.2.2.2")
+
+	ld.mu.RLock()
+	remaining := len(ld.limitedIPs[email])
+	ld.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected limitedIPs to be released after toggle, got %d entries", remaining)
+	}
+}
+
+type errDispatcher struct {
+	err error
+}
+
+func (e errDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (e errDispatcher) Start() error      { return nil }
+func (e errDispatcher) Close() error      { return nil }
+func (e errDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	return nil, e.err
+}
+func (e errDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+	return e.err
+}
+
+var _ routing.Dispatcher = errDispatcher{}
+var _ routing.Dispatcher = (*LimitDispatcher)(nil)
+var _ = xrayDispatcher.Config{}
+
+func TestLimitDispatcher_DispatchLinkErrorReleasesTracking(t *testing.T) {
+	ld := &LimitDispatcher{
+		innerDisp:  errDispatcher{err: context.Canceled},
+		limitedIPs: make(map[string]map[string]int),
+	}
+	email := userEmail(1)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Source: net.TCPDestination(net.ParseAddress("1.1.1.1"), 12345),
+		User:   &protocol.MemoryUser{Email: email},
+	})
+	origWriter := buf.Discard
+	link := &transport.Link{Reader: nopReader{}, Writer: origWriter}
+
+	dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
+	if err := ld.DispatchLink(ctx, dest, link); err == nil {
+		t.Fatal("expected error from inner DispatchLink")
+	}
+	if got := ld.connCount.Load(); got != 0 {
+		t.Fatalf("expected connCount=0 after error, got %d", got)
+	}
+	if link.Writer != origWriter {
+		t.Fatal("expected original writer to be restored after inner DispatchLink error")
+	}
+	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+		t.Fatal("expected device limit slot to be released after inner DispatchLink error")
 	}
 }

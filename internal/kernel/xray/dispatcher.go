@@ -131,7 +131,14 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	if email != "" {
 		d.trackLink(link, email, sourceIP, isTCP)
 	}
-	return d.innerDisp.DispatchLink(ctx, dest, link)
+	if err := d.innerDisp.DispatchLink(ctx, dest, link); err != nil {
+		if cw, ok := link.Writer.(*closeTrackingWriter); ok {
+			cw.release()
+			link.Writer = cw.Writer
+		}
+		return err
+	}
+	return nil
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
@@ -217,27 +224,27 @@ func (d *LimitDispatcher) ResetConns() {
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
 // Traffic bytes are intentionally left to xray's built-in stats pipeline.
 func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
-	d.mu.RLock()
-	emailToUID := d.emailToUID
-	limitedIPs := d.limitedIPs
-	d.mu.RUnlock()
-
 	aliveIPs = make(map[int]map[string]bool)
 
-	// Collect IPs from limited users (under RLock snapshot).
-	for email, ipsMap := range limitedIPs {
+	d.mu.RLock()
+	emailToUID := d.emailToUID
+	// Collect IPs from limited users while holding RLock to prevent concurrent map iteration/write.
+	for email, ipsMap := range d.limitedIPs {
 		uid := emailToUID[email]
 		if uid == 0 {
 			continue
 		}
 		ipSet := make(map[string]bool, len(ipsMap))
-		for ip := range ipsMap {
-			ipSet[ip] = true
+		for ip, cnt := range ipsMap {
+			if cnt > 0 {
+				ipSet[ip] = true
+			}
 		}
 		if len(ipSet) > 0 {
 			aliveIPs[uid] = ipSet
 		}
 	}
+	d.mu.RUnlock()
 
 	// Collect IPs from unlimited users (lock-free).
 	d.unlimitedIPs.Range(func(key, value interface{}) bool {
@@ -266,9 +273,18 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
 
+func (d *LimitDispatcher) addUnlimitedConn(email, sourceIP string) {
+	v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+	ic := v.(*ipCounter)
+
+	// Increment IP refcount atomically.
+	rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
+	rv.(*atomic.Int64).Add(1)
+}
+
 // checkDeviceLimit enforces per-user device limits.
 // Fast path: unlimited users use lock-free sync.Map.
-// Slow path: limited users use RWMutex with deterministic IP ordering.
+// Slow path: limited users use Mutex with deterministic IP ordering.
 func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
 	d.mu.RLock()
 	limit, hasLimit := d.deviceLimits[email]
@@ -277,63 +293,31 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	// Fast path: no device limit — use lock-free sync.Map.
 	if !hasLimit || limit <= 0 {
 		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			ic := v.(*ipCounter)
-
-			// Increment IP refcount atomically.
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
+			d.addUnlimitedConn(email, sourceIP)
 		}
 		return false
 	}
 
-	// Slow path: user has device limit — need deterministic ordering.
-	d.mu.RLock()
-	ips := d.limitedIPs[email]
-	if ips != nil && ips[sourceIP] > 0 {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-
-	if ips != nil && len(ips) < limit {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			if d.limitedIPs[email] == nil {
-				d.limitedIPs[email] = make(map[string]int)
-			}
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-	d.mu.RUnlock()
-
-	// Over limit — need write lock for deterministic check.
+	// Slow path: hold write lock across check + update to prevent TOCTOU nil-map panics
+	// with delConn/UpdateLimits/ResetConns.
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// Re-check under write lock.
-	ips = d.limitedIPs[email]
-	if ips == nil {
-		ips = make(map[string]int)
-		d.limitedIPs[email] = ips
-	}
-
-	if ips[sourceIP] > 0 {
+	limit, hasLimit = d.deviceLimits[email]
+	if !hasLimit || limit <= 0 {
 		if isTCP {
-			ips[sourceIP]++
+			d.addUnlimitedConn(email, sourceIP)
 		}
 		return false
 	}
 
-	if len(ips) < limit {
+	ips := d.limitedIPs[email]
+	if len(ips) < limit || ips[sourceIP] > 0 {
 		if isTCP {
+			if ips == nil {
+				ips = make(map[string]int)
+				d.limitedIPs[email] = ips
+			}
 			ips[sourceIP]++
 		}
 		return false
@@ -360,7 +344,7 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 
 // delConn decrements the IP refcount when a connection closes.
 func (d *LimitDispatcher) delConn(email, sourceIP string) {
-	// Check if this is an unlimited user first (lock-free).
+	// Check unlimited IPs first (lock-free) if this sourceIP is tracked there.
 	if v, ok := d.unlimitedIPs.Load(email); ok {
 		ic := v.(*ipCounter)
 		if rv, ok := ic.ips.Load(sourceIP); ok {
@@ -368,11 +352,11 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 			if counter.Add(-1) <= 0 {
 				ic.ips.Delete(sourceIP)
 			}
+			return
 		}
-		return
 	}
 
-	// Limited user — use write lock.
+	// Limited user (or user toggled between limited/unlimited) — use write lock.
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if ips, ok := d.limitedIPs[email]; ok {
@@ -392,16 +376,18 @@ type closeTrackingWriter struct {
 	closed  atomic.Bool
 }
 
-func (w *closeTrackingWriter) Close() error {
+func (w *closeTrackingWriter) release() {
 	if w.closed.CompareAndSwap(false, true) {
 		w.onClose()
 	}
+}
+
+func (w *closeTrackingWriter) Close() error {
+	w.release()
 	return common.Close(w.Writer)
 }
 
 func (w *closeTrackingWriter) Interrupt() {
-	if w.closed.CompareAndSwap(false, true) {
-		w.onClose()
-	}
+	w.release()
 	common.Interrupt(w.Writer)
 }

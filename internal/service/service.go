@@ -218,6 +218,10 @@ func (s *Service) Run(ctx context.Context) error {
 			s.reportDevices()
 
 		case <-pullTicker.C:
+			s.handleCertRenewal(ctx)
+			if !s.kernel.IsRunning() {
+				s.ensureRunning()
+			}
 			// When WebSocket is connected, skip REST polling entirely.
 			// Config/user updates arrive via WS push.
 			if s.wsClient != nil && s.wsClient.IsConnected() {
@@ -304,13 +308,13 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		"users", len(bootstrap.Users),
 	)
 
+	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if len(bootstrap.Users) == 0 {
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
 		return nil
 	}
 
-	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
 		return fmt.Errorf("start kernel")
 	}
@@ -609,7 +613,6 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}
 
 	currentConfigHash := s.lastConfigHash
-	certChanged := s.cert.CertRenewed()
 
 	go func() {
 		defer s.pullActive.Store(false)
@@ -621,11 +624,11 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged}
+		result := pullResult{}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
-			if result.configHash == currentConfigHash && !certChanged {
+			if result.configHash == currentConfigHash {
 				result.config = nil
 			}
 		}
@@ -684,7 +687,17 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 	if configChanged {
 		s.applyChanges(ctx, true, false)
+	} else if !s.kernel.IsRunning() {
+		s.ensureRunning()
 	}
+}
+
+func (s *Service) handleCertRenewal(ctx context.Context) {
+	if !s.cert.CertRenewed() {
+		return
+	}
+	nlog.Core().Info("certificate renewed, kernel restart needed")
+	s.applyChanges(ctx, true, false)
 }
 
 // ─── User state helpers ─────────────────────────────────────────────────────
@@ -795,31 +808,44 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 	switch action {
 	case "add":
 		// Defensive check for empty or nil deltaUsers
-		if deltaUsers == nil || len(deltaUsers) == 0 {
+		if len(deltaUsers) == 0 {
 			return
 		}
-		merged := mergeUsers(s.lastUsers, deltaUsers)
+		prevSnapshot := append([]model.UserSpec(nil), s.lastUsers...)
+		merged := mergeUsers(prevSnapshot, deltaUsers)
 
-		if !s.ensureRunning() {
+		prevUsers, prevHash := s.prepareUserState(merged)
+		if !s.kernel.IsRunning() {
+			if s.lastConfig == nil || !s.startKernel(s.lastConfig, merged) {
+				s.restoreUserState(prevUsers, prevHash)
+			}
 			return
 		}
 
+		var removeErr error
 		for _, delta := range deltaUsers {
-			for _, old := range s.lastUsers {
+			for _, old := range prevSnapshot {
 				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.kernel.RemoveUsers([]model.UserSpec{old})
+					if _, rmErr := s.kernel.RemoveUsers([]model.UserSpec{old}); rmErr != nil {
+						removeErr = rmErr
+					}
 					break
 				}
 			}
 		}
 
-		prevUsers, prevHash := s.prepareUserState(merged)
-		added, err := s.kernel.AddUsers(deltaUsers)
+		var added int
+		err := removeErr
+		if err == nil {
+			added, err = s.kernel.AddUsers(deltaUsers)
+		}
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
 			if _, _, err := s.kernel.UpdateUsers(merged); err != nil {
-				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
-				s.restoreUserState(prevUsers, prevHash)
+				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v, restarting kernel", err))
+				if s.lastConfig == nil || !s.startKernel(s.lastConfig, merged) {
+					s.restoreUserState(prevUsers, prevHash)
+				}
 				return
 			}
 		}

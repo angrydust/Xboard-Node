@@ -3,11 +3,23 @@ package xray
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	stdnet "net"
+	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/apernet/quic-go/http3"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -19,6 +31,7 @@ import (
 	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	hysteriaInternet "github.com/xtls/xray-core/transport/internet/hysteria"
 	"golang.org/x/time/rate"
 )
 
@@ -357,5 +370,219 @@ func TestMarshalConfig_LoadsInXrayCore(t *testing.T) {
 				t.Fatalf("unexpected parsed config: %+v", pbCfg)
 			}
 		})
+	}
+}
+
+func generateTestCertWithSerial(t *testing.T, serial int64) (kernel.TLSCert, *big.Int) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	sn := big.NewInt(serial)
+	tmpl := &x509.Certificate{
+		SerialNumber: sn,
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate() error = %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey() error = %v", err)
+	}
+	return kernel.TLSCert{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+	}, sn
+}
+
+func reservePort(t *testing.T, network string) int {
+	t.Helper()
+	if network == "udp4" || network == "udp" {
+		pc, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket() error = %v", err)
+		}
+		port := pc.LocalAddr().(*stdnet.UDPAddr).Port
+		_ = pc.Close()
+		return port
+	}
+	ln, err := stdnet.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error = %v", err)
+	}
+	port := ln.Addr().(*stdnet.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func authHysteriaHTTP3(t *testing.T, port int, auth string) (int, *big.Int) {
+	t.Helper()
+	tr := &http3.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"h3"},
+		},
+	}
+	defer tr.Close()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   5 * time.Second,
+	}
+	url := fmt.Sprintf("https://127.0.0.1:%d%s", port, hysteriaInternet.URLPath)
+	req, err := http.NewRequest(http.MethodPost, url, nil)
+	if err != nil {
+		t.Fatalf("NewRequest() error = %v", err)
+	}
+	req.Host = hysteriaInternet.URLHost
+	req.Header.Set(hysteriaInternet.RequestHeaderAuth, auth)
+	req.Header.Set(hysteriaInternet.CommonHeaderCCRX, "0")
+	req.Header.Set(hysteriaInternet.CommonHeaderPadding, "testpadding")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("hysteria HTTP/3 auth request error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	var serial *big.Int
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		serial = resp.TLS.PeerCertificates[0].SerialNumber
+	}
+	return resp.StatusCode, serial
+}
+
+func TestXrayHysteriaReloadStopStartAndUUIDRotationRealQUIC(t *testing.T) {
+	port := reservePort(t, "udp4")
+	cert1, sn1 := generateTestCertWithSerial(t, 101)
+	cert2, sn2 := generateTestCertWithSerial(t, 202)
+	cert3, sn3 := generateTestCertWithSerial(t, 303)
+
+	nc := &model.NodeSpec{
+		Protocol:   "hysteria",
+		ListenIP:   "127.0.0.1",
+		ServerPort: port,
+		Version:    2,
+		UpMbps:     50,
+		DownMbps:   50,
+	}
+	users1 := []model.UserSpec{{ID: 1, UUID: "secret-1"}}
+
+	x := New(config.KernelConfig{Type: "xray", LogLevel: "warn"})
+	t.Cleanup(x.Stop)
+
+	if err := x.Start(nc, users1, cert1); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	status, sn := authHysteriaHTTP3(t, port, "secret-1")
+	if status != hysteriaInternet.StatusAuthOK || sn == nil || sn.Cmp(sn1) != 0 {
+		t.Fatalf("initial auth = (%d, %v), want (%d, %v)", status, sn, hysteriaInternet.StatusAuthOK, sn1)
+	}
+
+	// Rotate UUID via AddUsers on same user ID.
+	if added, err := x.AddUsers([]model.UserSpec{{ID: 1, UUID: "secret-1b"}}); err != nil || added != 1 {
+		t.Fatalf("AddUsers(uuid rotate) = (%d, %v), want (1, nil)", added, err)
+	}
+	if st, _ := authHysteriaHTTP3(t, port, "secret-1"); st == hysteriaInternet.StatusAuthOK {
+		t.Fatal("old UUID should be rejected after AddUsers UUID rotation")
+	}
+	if st, _ := authHysteriaHTTP3(t, port, "secret-1b"); st != hysteriaInternet.StatusAuthOK {
+		t.Fatalf("rotated UUID auth status = %d, want %d", st, hysteriaInternet.StatusAuthOK)
+	}
+
+	// Simulate an active tracked connection on old instance before Reload().
+	// Before the fix, SO_REUSEPORT kept the old UDP socket alive for 5 minutes and split QUIC packets.
+	x.mu.Lock()
+	x.limitDispatcher.connCount.Add(1)
+	x.mu.Unlock()
+
+	users2 := []model.UserSpec{{ID: 1, UUID: "secret-2"}}
+	if err := x.Reload(nc, users2, cert2); err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+
+	// All new QUIC connections must land on the new instance serving cert2 and secret-2.
+	for i := 0; i < 6; i++ {
+		st, gotSN := authHysteriaHTTP3(t, port, "secret-2")
+		if st != hysteriaInternet.StatusAuthOK || gotSN == nil || gotSN.Cmp(sn2) != 0 {
+			t.Fatalf("attempt %d after reload = (%d, %v), want (%d, %v)", i, st, gotSN, hysteriaInternet.StatusAuthOK, sn2)
+		}
+		if stOld, _ := authHysteriaHTTP3(t, port, "secret-1b"); stOld == hysteriaInternet.StatusAuthOK {
+			t.Fatalf("attempt %d: stale old secret accepted after reload", i)
+		}
+	}
+
+	// Stop -> Reload with identical state must actually restart the kernel (was a no-op before).
+	x.Stop()
+	if x.IsRunning() {
+		t.Fatal("expected IsRunning() == false after Stop()")
+	}
+	if err := x.Reload(nc, users2, cert2); err != nil {
+		t.Fatalf("Reload() after Stop() error = %v", err)
+	}
+	if !x.IsRunning() {
+		t.Fatal("expected Reload() after Stop() to restart kernel")
+	}
+	stRestart, gotSN2 := authHysteriaHTTP3(t, port, "secret-2")
+	if stRestart != hysteriaInternet.StatusAuthOK || gotSN2 == nil || gotSN2.Cmp(sn2) != 0 {
+		t.Fatalf("auth after Stop->Reload = (%d, %v), want (%d, %v)", stRestart, gotSN2, hysteriaInternet.StatusAuthOK, sn2)
+	}
+
+	// Stop -> immediate Start with cert3 must release the old socket synchronously and serve cert3.
+	x.Stop()
+	if err := x.Start(nc, users2, cert3); err != nil {
+		t.Fatalf("Start() after Stop() error = %v", err)
+	}
+	st3, gotSN3 := authHysteriaHTTP3(t, port, "secret-2")
+	if st3 != hysteriaInternet.StatusAuthOK || gotSN3 == nil || gotSN3.Cmp(sn3) != 0 {
+		t.Fatalf("auth after Stop->Start = (%d, %v), want (%d, %v)", st3, gotSN3, hysteriaInternet.StatusAuthOK, sn3)
+	}
+}
+
+func TestXrayUpdateAndAddUsersPropagateErrorsWithoutPoisoningState(t *testing.T) {
+	port := reservePort(t, "tcp4")
+	nc := &model.NodeSpec{
+		Protocol:   "vless",
+		ListenIP:   "127.0.0.1",
+		ServerPort: port,
+		Network:    "tcp",
+	}
+	validUser := model.UserSpec{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}
+	invalidUser := model.UserSpec{ID: 2, UUID: "invalid-uuid-that-exceeds-maximum-length-over-36-chars"}
+
+	x := New(config.KernelConfig{Type: "xray", LogLevel: "warn"})
+	t.Cleanup(x.Stop)
+
+	if err := x.Start(nc, []model.UserSpec{validUser}, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	if _, _, err := x.UpdateUsers([]model.UserSpec{validUser, invalidUser}); err == nil {
+		t.Fatal("expected UpdateUsers to return error on invalid UUID")
+	}
+	x.mu.Lock()
+	countAfterUpdate := len(x.users)
+	x.mu.Unlock()
+	if countAfterUpdate != 1 {
+		t.Fatalf("expected failed user not to be recorded in x.users, got %d users", countAfterUpdate)
+	}
+
+	if _, err := x.AddUsers([]model.UserSpec{invalidUser}); err == nil {
+		t.Fatal("expected AddUsers to return error on invalid UUID")
+	}
+	x.mu.Lock()
+	countAfterAdd := len(x.users)
+	x.mu.Unlock()
+	if countAfterAdd != 1 {
+		t.Fatalf("expected failed AddUsers not to poison x.users, got %d users", countAfterAdd)
 	}
 }

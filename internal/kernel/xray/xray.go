@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -55,6 +56,10 @@ const (
 //   - running (atomic) gates fast-path checks in IsRunning / GetConnections.
 type Xray struct {
 	cfg config.KernelConfig
+
+	// lifecycleMu serialises Start, Reload (full restart), Stop, and UserManager mutations.
+	// Lock order: lifecycleMu -> mu (never reversed; mu is never held across I/O).
+	lifecycleMu sync.Mutex
 
 	// mu protects instance, limitDispatcher, users, protocol, inboundTag,
 	// lastKernelHash, and cumTraffic. Never held during slow I/O.
@@ -116,6 +121,12 @@ func (x *Xray) Protocols() []string {
 //	Phase 4 – Swap:       store new, extract old     (brief kernel lock)
 //	Phase 5 – RecycleOld: close old in background    (non-blocking)
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+	return x.startLocked(nodeConfig, users, tls)
+}
+
+func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
 	x.ensureGeoData(nodeConfig)
 
@@ -138,6 +149,30 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		return fmt.Errorf("create xray: %w", err)
 	}
 
+	x.mu.Lock()
+	old := x.instance
+	oldLD := x.limitDispatcher
+	oldProto := x.protocol
+	oldInboundTag := x.inboundTag
+	stopBeforeStart := old != nil && (oldProto == "hysteria" || nodeConfig.Protocol == "hysteria")
+	if stopBeforeStart {
+		x.instance = nil
+		x.limitDispatcher = nil
+		x.lastKernelHash = ""
+		x.running.Store(false)
+	}
+	x.mu.Unlock()
+
+	if stopBeforeStart {
+		// UDP/QUIC (Hysteria2) sockets share the same port under SO_REUSEPORT;
+		// leaving the old listener draining splits incoming QUIC packets across
+		// old and new sockets. Release the old listener before starting the new one.
+		closeInstanceSync(old, oldLD)
+		old = nil
+		oldLD = nil
+		oldInboundTag = ""
+	}
+
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
 	if err := startWithTimeout(inst, startTimeout); err != nil {
 		inst.Close()
@@ -146,8 +181,11 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 
 	// ── Phase 4: Swap old → new (brief kernel lock) ─────────────────────
 	x.mu.Lock()
-	old := x.instance
-	oldLD := x.limitDispatcher
+	if !stopBeforeStart {
+		old = x.instance
+		oldLD = x.limitDispatcher
+		oldInboundTag = x.inboundTag
+	}
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = users
@@ -160,8 +198,8 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.running.Store(true)
 	x.mu.Unlock()
 
-	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
-	closeOld(old, oldLD)
+	// ── Phase 5: Recycle old (background, non-blocking for TCP) ─────────
+	closeOld(old, oldLD, oldInboundTag)
 
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
@@ -184,7 +222,7 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
-	same := x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
+	same := x.instance != nil && x.running.Load() && x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
 	if same {
 		x.users = users
 		x.mu.Unlock()
@@ -193,12 +231,33 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	}
 	x.mu.Unlock()
 
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+
+	x.mu.Lock()
+	same = x.instance != nil && x.running.Load() && x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
+	if same {
+		x.users = users
+		x.mu.Unlock()
+		x.updateDispatcherLimits(users)
+		x.updateBandwidthLimits(users)
+		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
+		return nil
+	}
+	x.mu.Unlock()
+
 	nlog.Core().Info("xray: configuration changed, performing full restart")
-	return x.Start(nodeConfig, users, tls)
+	return x.startLocked(nodeConfig, users, tls)
 }
 
 // Stop gracefully shuts down the kernel, draining active connections first.
 func (x *Xray) Stop() {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+	x.stopLocked()
+}
+
+func (x *Xray) stopLocked() {
 	x.running.Store(false)
 
 	x.mu.Lock()
@@ -206,12 +265,13 @@ func (x *Xray) Stop() {
 	ld := x.limitDispatcher
 	x.instance = nil
 	x.limitDispatcher = nil
+	x.lastKernelHash = ""
 	x.mu.Unlock()
 
 	if ld != nil {
 		drainConns(ld, drainTimeout)
 	}
-	closeOld(inst, ld)
+	closeInstanceSync(inst, ld)
 }
 
 func (x *Xray) IsRunning() bool { return x.running.Load() }
@@ -287,20 +347,26 @@ func (x *Xray) ClearGlobalDevices() {}
 // existing users, so this method always merges properties and refreshes the
 // dispatcher limits — even when no brand-new users need to be added.
 func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, fmt.Errorf("not running")
 	}
 
-	// Merge: overwrite existing users' properties, collect truly new ones.
+	prevUsers := append([]model.UserSpec(nil), x.users...)
 	userMap := make(map[int]model.UserSpec, len(x.users))
 	for _, u := range x.users {
 		userMap[u.ID] = u
 	}
-	var toAdd []model.UserSpec
+	var toAdd, toRemove []model.UserSpec
 	for _, u := range users {
-		if _, exists := userMap[u.ID]; !exists {
+		if prev, exists := userMap[u.ID]; !exists {
+			toAdd = append(toAdd, u)
+		} else if prev.UUID != u.UUID {
+			toRemove = append(toRemove, prev)
 			toAdd = append(toAdd, u)
 		}
 		userMap[u.ID] = u // always overwrite properties
@@ -310,12 +376,12 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		merged = append(merged, u)
 	}
 
-	if len(toAdd) == 0 {
+	if len(toAdd) == 0 && len(toRemove) == 0 {
 		// No new kernel users, but properties (limits) may have changed.
 		x.users = merged
 		x.mu.Unlock()
 		x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
+		x.updateBandwidthLimits(merged)
 		return 0, nil
 	}
 
@@ -325,38 +391,19 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: AddUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, merged, t); err != nil {
+		if err := x.startLocked(nc, merged, t); err != nil {
 			return 0, err
 		}
 		return len(toAdd), nil
 	}
 
-	proto := x.protocol
-	nc := x.nodeConfig
+	proto, nc := x.protocol, x.nodeConfig
 	x.mu.Unlock()
 
-	ctx := context.Background()
-	added := 0
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user, cannot build account", "user", u.ID, "error", err)
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed", "user", u.ID, "error", err)
-			continue
-		}
-		added++
+	added, _, err := x.syncUserManager(um, proto, nc, prevUsers, merged, toRemove, toAdd)
+	if err != nil {
+		return added, err
 	}
-
-	// Update bookkeeping with full merged list (new users + updated properties).
-	x.mu.Lock()
-	x.users = merged
-	x.mu.Unlock()
-	x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
-
 	nlog.Core().Info("xray: users added via UserManager", "added", added, "total", len(merged))
 	return added, nil
 }
@@ -364,6 +411,9 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 // RemoveUsers removes users from the running kernel via xray's UserManager API.
 // Truly hitless for supported protocols — remaining connections unaffected.
 func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
@@ -389,7 +439,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 
 	if len(kept) == 0 {
 		x.mu.Unlock()
-		x.Stop()
+		x.stopLocked()
 		return removed, nil
 	}
 
@@ -398,7 +448,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: RemoveUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, kept, t); err != nil {
+		if err := x.startLocked(nc, kept, t); err != nil {
 			return 0, err
 		}
 		return removed, nil
@@ -430,15 +480,18 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 // changed, updates the dispatcher without restarting. Otherwise uses
 // UserManager for hitless add/remove where supported.
 func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err error) {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, 0, fmt.Errorf("not running")
 	}
+	prevUsers := append([]model.UserSpec(nil), x.users...)
 	toAdd, toRemove := kernel.UserDiff(x.users, users)
-	added, removed = len(toAdd), len(toRemove)
 
-	if added == 0 && removed == 0 {
+	if len(toAdd) == 0 && len(toRemove) == 0 {
 		// Only limits changed — update dispatcher without restart.
 		x.users = users
 		x.mu.Unlock()
@@ -454,44 +507,95 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		nc, t := x.nodeConfig, x.tls
 		x.mu.Unlock()
 		nlog.Core().Debug("xray: UpdateUsers fallback to restart", "reason", umErr)
-		if err = x.Start(nc, users, t); err != nil {
+		if err = x.startLocked(nc, users, t); err != nil {
 			return 0, 0, err
 		}
-		return
+		return len(toAdd), len(toRemove), nil
 	}
 
 	proto := x.protocol
 	nc := x.nodeConfig
 	x.mu.Unlock()
 
+	added, removed, err = x.syncUserManager(um, proto, nc, prevUsers, users, toRemove, toAdd)
+	if err != nil {
+		return added, removed, err
+	}
+
+	nlog.Core().Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
+	return added, removed, nil
+}
+
+// syncUserManager applies removals and additions against UserManager and updates
+// x.users/limits to reflect only users actually present in UserManager.
+func (x *Xray) syncUserManager(
+	um xrayProxy.UserManager,
+	proto string,
+	nc *model.NodeSpec,
+	currentUsers, targetUsers, toRemove, toAdd []model.UserSpec,
+) (added, removed int, err error) {
 	ctx := context.Background()
 
-	// Remove first, then add (order matters for UUID changes on same ID)
+	actual := make(map[int]model.UserSpec, len(targetUsers))
+	for _, u := range currentUsers {
+		actual[u.ID] = u
+	}
+
+	var errs []error
+	// Remove first, then add (order matters for UUID changes on same ID).
 	for _, u := range toRemove {
 		email := userEmail(u.ID)
-		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
+		if rmErr := um.RemoveUser(ctx, email); rmErr != nil {
+			nlog.Core().Debug("xray: RemoveUser skipped", "user", u.ID, "error", rmErr)
+		} else {
+			removed++
 		}
+		delete(actual, u.ID)
 	}
+
+	addSet := make(map[int]struct{}, len(toAdd))
 	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user in UpdateUsers", "user", u.ID, "error", err)
+		addSet[u.ID] = struct{}{}
+		mu, buildErr := toMemoryUser(proto, nc, u)
+		if buildErr != nil {
+			nlog.Core().Warn("xray: skip user, cannot build account", "user", u.ID, "error", buildErr)
+			errs = append(errs, fmt.Errorf("user %d: %w", u.ID, buildErr))
 			continue
 		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed in UpdateUsers", "user", u.ID, "error", err)
+		if addErr := um.AddUser(ctx, mu); addErr != nil {
+			nlog.Core().Warn("xray: AddUser failed", "user", u.ID, "error", addErr)
+			errs = append(errs, fmt.Errorf("add user %d: %w", u.ID, addErr))
+			continue
 		}
+		actual[u.ID] = u
+		added++
+	}
+
+	// Preserve property updates (speed/device limits) for retained users whose auth did not change.
+	for _, u := range targetUsers {
+		if _, isNew := addSet[u.ID]; isNew {
+			continue
+		}
+		if _, exists := actual[u.ID]; exists {
+			actual[u.ID] = u
+		}
+	}
+
+	finalUsers := make([]model.UserSpec, 0, len(actual))
+	for _, u := range actual {
+		finalUsers = append(finalUsers, u)
 	}
 
 	x.mu.Lock()
-	x.users = users
+	x.users = finalUsers
 	x.mu.Unlock()
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
+	x.updateDispatcherLimits(finalUsers)
+	x.updateBandwidthLimits(finalUsers)
 
-	nlog.Core().Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
-	return
+	if len(errs) > 0 {
+		return added, removed, errors.Join(errs...)
+	}
+	return added, removed, nil
 }
 
 var _ kernel.Kernel = (*Xray)(nil)
@@ -683,9 +787,18 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 // closeOld shuts down a previously running instance and its dispatcher.
 // Recycling happens in a background goroutine to prevent the main thread
 // from blocking on slow connection draining, enabling "hitless" reload.
-func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
+func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher, inboundTag string) {
 	if inst == nil {
 		return
+	}
+	// Stop accepting new connections on the old inbound immediately so all new
+	// traffic routes to the replacement instance while active streams drain.
+	if inboundTag != "" {
+		if im := inst.GetFeature(inbound.ManagerType()); im != nil {
+			if mgr, ok := im.(inbound.Manager); ok {
+				_ = mgr.RemoveHandler(context.Background(), inboundTag)
+			}
+		}
 	}
 	go func() {
 		// 1. Drain connections gracefully (best effort, e.g. 5 minutes)
@@ -695,12 +808,20 @@ func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
 			drainConns(ld, 5*time.Minute)
 		}
 		// 2. Hard close
-		inst.Close()
-		if ld != nil {
-			ld.ResetConns()
-		}
+		closeInstanceSync(inst, ld)
 		nlog.Core().Debug("xray: old instance recycled")
 	}()
+}
+
+func closeInstanceSync(inst *xrayCore.Instance, ld *LimitDispatcher) {
+	if inst != nil {
+		if err := inst.Close(); err != nil {
+			nlog.Core().Debug("xray: close instance error", "error", err)
+		}
+	}
+	if ld != nil {
+		ld.ResetConns()
+	}
 }
 
 // drainConns waits up to timeout for the dispatcher's active connections to
