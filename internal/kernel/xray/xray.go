@@ -20,6 +20,7 @@ import (
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
+	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/trojan"
@@ -572,7 +573,11 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 	case "shadowsocks":
 		if strings.HasPrefix(nc.Cipher, "2022-blake3-") {
 			// 2022-blake3 multi-user mode
-			mu.Account = &ss2022.MemoryAccount{Key: u.UUID}
+			key, err := ss2022KeyBytes(nc.Cipher, u.UUID)
+			if err != nil {
+				return nil, fmt.Errorf("build ss2022 account: %w", err)
+			}
+			mu.Account = &ss2022.MemoryAccount{Key: key}
 		} else {
 			// Traditional SS — build via getCipher path
 			ct := parseCipherType(nc.Cipher)
@@ -583,6 +588,13 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			mu.Account = cipherObj
 		}
 
+	case "hysteria":
+		acc, err := (&hysteriaaccount.Account{Auth: u.UUID}).AsAccount()
+		if err != nil {
+			return nil, fmt.Errorf("build hysteria account: %w", err)
+		}
+		mu.Account = acc
+
 	default:
 		return nil, fmt.Errorf("protocol %q does not support MemoryUser", proto)
 	}
@@ -592,17 +604,17 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 
 // parseCipherType maps a cipher name string to the xray CipherType enum.
 func parseCipherType(cipher string) shadowsocks.CipherType {
-	switch cipher {
-	case "aes-128-gcm":
+	switch strings.ToLower(cipher) {
+	case "aes-128-gcm", "aead_aes_128_gcm":
 		return shadowsocks.CipherType_AES_128_GCM
-	case "aes-256-gcm":
+	case "aes-256-gcm", "aead_aes_256_gcm":
 		return shadowsocks.CipherType_AES_256_GCM
-	case "chacha20-ietf-poly1305", "chacha20-poly1305":
+	case "chacha20-ietf-poly1305", "chacha20-poly1305", "aead_chacha20_poly1305":
 		return shadowsocks.CipherType_CHACHA20_POLY1305
-	case "xchacha20-ietf-poly1305", "xchacha20-poly1305":
+	case "xchacha20-ietf-poly1305", "xchacha20-poly1305", "aead_xchacha20_poly1305":
 		return shadowsocks.CipherType_XCHACHA20_POLY1305
 	case "none", "plain":
-		return shadowsocks.CipherType_NONE
+		return shadowsocks.CipherType_UNKNOWN
 	default:
 		return shadowsocks.CipherType_AES_256_GCM
 	}

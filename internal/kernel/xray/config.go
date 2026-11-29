@@ -316,21 +316,31 @@ var ss2022Methods = map[string]ss2022Config{
 	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
 }
 
+// ss2022KeyBytes derives the fixed-length raw PSK bytes for a Shadowsocks 2022 user.
+func ss2022KeyBytes(cipher, secret string) ([]byte, error) {
+	cfg, ok := ss2022Methods[cipher]
+	if !ok {
+		return nil, fmt.Errorf("unsupported ss2022 cipher: %s", cipher)
+	}
+	raw := make([]byte, cfg.size)
+	copy(raw, secret)
+	return raw, nil
+}
+
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
-	ss2022, isSS2022 := ss2022Methods[nc.Cipher]
+	_, isSS2022 := ss2022Methods[nc.Cipher]
 
 	clients := make([]M, 0, len(users))
 
 	if isSS2022 {
 		// SS2022: server key at top level, per-user key must be Base64 of fixed-length raw bytes.
 		// Only blake3-aes-* supports multi-user in Xray; chacha20 variant is single-user only.
-		rawBuf := make([]byte, ss2022.size)
 		for i := range users {
 			u := &users[i]
-			for j := range rawBuf {
-				rawBuf[j] = 0
+			rawBuf, err := ss2022KeyBytes(nc.Cipher, u.UUID)
+			if err != nil {
+				continue
 			}
-			copy(rawBuf, u.UUID)
 			clients = append(clients, M{
 				"password": base64.StdEncoding.EncodeToString(rawBuf),
 				"email":    userEmail(u.ID),
@@ -414,7 +424,10 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 			"email": userEmail(u.ID),
 		})
 	}
-	base["settings"] = M{"clients": clients}
+	base["settings"] = M{
+		"version": nc.Version,
+		"clients": clients,
+	}
 
 	ss := M{
 		"network": "hysteria",

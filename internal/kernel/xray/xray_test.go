@@ -1,17 +1,24 @@
 package xray
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"sync/atomic"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
 	xrayCore "github.com/xtls/xray-core/core"
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	xraystats "github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/infra/conf/serial"
+	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
+	"github.com/xtls/xray-core/proxy/shadowsocks"
+	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"golang.org/x/time/rate"
 )
 
@@ -274,5 +281,81 @@ func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 	}
 	if x.IsRunning() {
 		t.Fatal("expected xray to stop when last user is removed")
+	}
+}
+
+func TestToMemoryUser_Shadowsocks2022AndHysteria(t *testing.T) {
+	u := model.UserSpec{ID: 3, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"}
+
+	mu128, err := toMemoryUser("shadowsocks", &model.NodeSpec{Protocol: "shadowsocks", Cipher: "2022-blake3-aes-128-gcm"}, u)
+	if err != nil {
+		t.Fatalf("ss2022-128 toMemoryUser() error = %v", err)
+	}
+	acc128, ok := mu128.Account.(*ss2022.MemoryAccount)
+	if !ok || len(acc128.Key) != 16 {
+		t.Fatalf("unexpected ss2022-128 account: %+v", mu128.Account)
+	}
+
+	mu256, err := toMemoryUser("shadowsocks", &model.NodeSpec{Protocol: "shadowsocks", Cipher: "2022-blake3-aes-256-gcm"}, u)
+	if err != nil {
+		t.Fatalf("ss2022-256 toMemoryUser() error = %v", err)
+	}
+	acc256, ok := mu256.Account.(*ss2022.MemoryAccount)
+	if !ok || len(acc256.Key) != 32 {
+		t.Fatalf("unexpected ss2022-256 account: %+v", mu256.Account)
+	}
+
+	muXChaCha, err := toMemoryUser("shadowsocks", &model.NodeSpec{Protocol: "shadowsocks", Cipher: "xchacha20-poly1305"}, u)
+	if err != nil {
+		t.Fatalf("xchacha20 toMemoryUser() error = %v", err)
+	}
+	accSS, ok := muXChaCha.Account.(*shadowsocks.MemoryAccount)
+	if !ok || accSS.CipherType != shadowsocks.CipherType_XCHACHA20_POLY1305 {
+		t.Fatalf("unexpected xchacha20 account: %+v", muXChaCha.Account)
+	}
+
+	if _, err := toMemoryUser("shadowsocks", &model.NodeSpec{Protocol: "shadowsocks", Cipher: "none"}, u); err == nil {
+		t.Fatal("expected unsupported cipher error for shadowsocks none")
+	}
+
+	muHy, err := toMemoryUser("hysteria", &model.NodeSpec{Protocol: "hysteria", Version: 2}, u)
+	if err != nil {
+		t.Fatalf("hysteria toMemoryUser() error = %v", err)
+	}
+	accHy, ok := muHy.Account.(*hysteriaaccount.MemoryAccount)
+	if !ok || accHy.Auth != u.UUID {
+		t.Fatalf("unexpected hysteria account: %+v", muHy.Account)
+	}
+}
+
+func TestMarshalConfig_LoadsInXrayCore(t *testing.T) {
+	serverKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 16))
+	users := []model.UserSpec{
+		{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"},
+	}
+	specs := []struct {
+		name string
+		nc   model.NodeSpec
+	}{
+		{name: "vmess", nc: model.NodeSpec{Protocol: "vmess", ServerPort: 10086, Network: "ws"}},
+		{name: "vless-xhttp", nc: model.NodeSpec{Protocol: "vless", ServerPort: 443, Network: "xhttp", NetworkSettings: map[string]any{"path": "/xhttp", "mode": "auto"}}},
+		{name: "trojan", nc: model.NodeSpec{Protocol: "trojan", ServerPort: 443, Network: "grpc", TLS: 1}},
+		{name: "ss-2022", nc: model.NodeSpec{Protocol: "shadowsocks", ServerPort: 8388, Cipher: "2022-blake3-aes-128-gcm", ServerKey: serverKey}},
+		{name: "hysteria2", nc: model.NodeSpec{Protocol: "hysteria", ServerPort: 8443, Version: 2, UpMbps: 100, DownMbps: 100}},
+	}
+	for _, tc := range specs {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := marshalConfig(config.KernelConfig{Type: "xray", LogLevel: "warn"}, &tc.nc, users, kernel.TLSCert{})
+			if err != nil {
+				t.Fatalf("marshalConfig() error = %v", err)
+			}
+			pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("serial.LoadJSONConfig() error = %v", err)
+			}
+			if pbCfg == nil || len(pbCfg.Inbound) != 1 {
+				t.Fatalf("unexpected parsed config: %+v", pbCfg)
+			}
+		})
 	}
 }
