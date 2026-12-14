@@ -24,10 +24,9 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/serial"
 	xrayCore "github.com/xtls/xray-core/core"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
-	xraystats "github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/infra/conf/serial"
+	confserial "github.com/xtls/xray-core/infra/conf/serial"
 	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
@@ -35,16 +34,21 @@ import (
 	"golang.org/x/time/rate"
 )
 
-func newStatsManager(t *testing.T) xraystats.Manager {
+func newTestXrayInstance(t *testing.T) *xrayCore.Instance {
 	t.Helper()
-	mgr, err := appstats.NewManager(context.Background(), &appstats.Config{})
+	inst, err := xrayCore.New(&xrayCore.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&appstats.Config{}),
+		},
+	})
 	if err != nil {
-		t.Fatalf("stats.NewManager() error = %v", err)
+		t.Fatalf("xrayCore.New() error = %v", err)
 	}
-	return mgr
+	t.Cleanup(func() { _ = inst.Close() })
+	return inst
 }
 
-func mustRegisterCounter(t *testing.T, mgr xraystats.Manager, name string) xraystats.Counter {
+func mustRegisterCounter(t *testing.T, mgr *appstats.Instance, name string) appstats.Counter {
 	t.Helper()
 	counter, err := mgr.RegisterCounter(name)
 	if err != nil {
@@ -57,20 +61,16 @@ func counterName(userID int, direction string) string {
 	return fmt.Sprintf("user>>>%s>>>traffic>>>%s", userEmail(userID), direction)
 }
 
-func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatcher) (*Xray, xraystats.Manager) {
+func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatcher) (*Xray, *appstats.Instance) {
 	t.Helper()
-	mgr := newStatsManager(t)
-	inst := new(xrayCore.Instance)
-	if err := inst.AddFeature(mgr); err != nil {
-		t.Fatalf("Instance.AddFeature(stats) error = %v", err)
-	}
+	inst := newTestXrayInstance(t)
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = users
 	x.cumTraffic = make(map[int][2]int64)
 	x.running.Store(true)
-	return x, mgr
+	return x, inst.Stats()
 }
 
 func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
@@ -196,11 +196,8 @@ func TestXrayCapabilities(t *testing.T) {
 
 
 func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
+	inst := newTestXrayInstance(t)
+	bm := inst.Bandwidth()
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.updateBandwidthLimits([]model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}})
@@ -212,11 +209,8 @@ func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 
 
 func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
+	inst := newTestXrayInstance(t)
+	bm := inst.Bandwidth()
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}}
@@ -235,11 +229,8 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 
 
 func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
+	inst := newTestXrayInstance(t)
+	bm := inst.Bandwidth()
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.users = []model.UserSpec{{ID: 2, UUID: "uuid-2", SpeedLimit: 16}}
@@ -253,11 +244,8 @@ func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	ld := newTestDispatcher()
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
+	inst := newTestXrayInstance(t)
+	bm := inst.Bandwidth()
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 1, SpeedLimit: 8}}
@@ -362,9 +350,9 @@ func TestMarshalConfig_LoadsInXrayCore(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshalConfig() error = %v", err)
 			}
-			pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(data))
+			pbCfg, err := confserial.LoadJSONConfig(bytes.NewReader(data))
 			if err != nil {
-				t.Fatalf("serial.LoadJSONConfig() error = %v", err)
+				t.Fatalf("confserial.LoadJSONConfig() error = %v", err)
 			}
 			if pbCfg == nil || len(pbCfg.Inbound) != 1 {
 				t.Fatalf("unexpected parsed config: %+v", pbCfg)

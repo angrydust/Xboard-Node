@@ -16,9 +16,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/stats"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
 	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
@@ -610,13 +607,9 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("instance is nil")
 	}
 
-	im := x.instance.GetFeature(inbound.ManagerType())
-	if im == nil {
+	inboundMgr := x.instance.InboundManager()
+	if inboundMgr == nil {
 		return nil, fmt.Errorf("inbound manager not available")
-	}
-	inboundMgr, ok := im.(inbound.Manager)
-	if !ok {
-		return nil, fmt.Errorf("inbound manager type assertion failed")
 	}
 
 	handler, err := inboundMgr.GetHandler(context.Background(), x.inboundTag)
@@ -624,12 +617,7 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("get handler %q: %w", x.inboundTag, err)
 	}
 
-	gi, ok := handler.(xrayProxy.GetInbound)
-	if !ok {
-		return nil, fmt.Errorf("handler does not implement GetInbound")
-	}
-
-	um, ok := gi.GetInbound().(xrayProxy.UserManager)
+	um, ok := handler.GetInbound().(xrayProxy.UserManager)
 	if !ok {
 		return nil, fmt.Errorf("protocol %q does not support UserManager", x.protocol)
 	}
@@ -794,10 +782,8 @@ func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher, inboundTag string) {
 	// Stop accepting new connections on the old inbound immediately so all new
 	// traffic routes to the replacement instance while active streams drain.
 	if inboundTag != "" {
-		if im := inst.GetFeature(inbound.ManagerType()); im != nil {
-			if mgr, ok := im.(inbound.Manager); ok {
-				_ = mgr.RemoveHandler(context.Background(), inboundTag)
-			}
+		if mgr := inst.InboundManager(); mgr != nil {
+			_ = mgr.RemoveHandler(context.Background(), inboundTag)
 		}
 	}
 	go func() {
@@ -840,12 +826,8 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 // when LimitDispatcher is not available. Returns per-user cumulative traffic.
 // Must be called with x.mu held.
 func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	sm := x.instance.GetFeature(stats.ManagerType())
-	if sm == nil {
-		return nil, nil
-	}
-	mgr, ok := sm.(stats.Manager)
-	if !ok {
+	mgr := x.instance.Stats()
+	if mgr == nil {
 		return nil, nil
 	}
 
@@ -886,12 +868,8 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 	if inst == nil {
 		return
 	}
-	feat := inst.GetFeature(featurebandwidth.ManagerType())
-	if feat == nil {
-		return
-	}
-	bm, ok := feat.(featurebandwidth.Manager)
-	if !ok {
+	bm := inst.Bandwidth()
+	if bm == nil {
 		return
 	}
 	bm.Reset()

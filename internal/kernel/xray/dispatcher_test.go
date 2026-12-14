@@ -8,12 +8,11 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 func newTestDispatcher() *LimitDispatcher {
@@ -200,7 +199,7 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 
 	origReader := nopReader{}
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
-	link := &transport.Link{Reader: origReader, Writer: origWriter}
+	link := &buf.Link{Reader: origReader, Writer: origWriter}
 
 	ld.trackLink(link, email, "1.1.1.1", true)
 
@@ -220,7 +219,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 		t.Fatal("first connection should be allowed")
 	}
 
-	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
+	link := &buf.Link{Reader: nopReader{}, Writer: buf.Discard}
 	ld.trackLink(link, email, "1.1.1.1", true)
 
 	if got := ld.connCount.Load(); got != 1 {
@@ -309,13 +308,12 @@ type errDispatcher struct {
 	err error
 }
 
-func (e errDispatcher) Type() interface{} { return routing.DispatcherType() }
 func (e errDispatcher) Start() error      { return nil }
 func (e errDispatcher) Close() error      { return nil }
-func (e errDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (e errDispatcher) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	return nil, e.err
 }
-func (e errDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (e errDispatcher) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	return e.err
 }
 
@@ -336,7 +334,7 @@ func TestLimitDispatcher_DispatchLinkErrorReleasesTracking(t *testing.T) {
 		User:   &protocol.MemoryUser{Email: email},
 	})
 	origWriter := buf.Discard
-	link := &transport.Link{Reader: nopReader{}, Writer: origWriter}
+	link := &buf.Link{Reader: nopReader{}, Writer: origWriter}
 
 	dest := net.TCPDestination(net.ParseAddress("8.8.8.8"), 443)
 	if err := ld.DispatchLink(ctx, dest, link); err == nil {

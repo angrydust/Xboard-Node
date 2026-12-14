@@ -3,59 +3,35 @@ package xray
 import (
 	"context"
 	"errors"
-	"reflect"
 	"sort"
 	"sync"
 	"sync/atomic"
-	_ "unsafe"
 
-	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	xrayCore "github.com/xtls/xray-core/core"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-// Access xray's internal config creator registry so we can replace the
-// default dispatcher factory with ours. This runs AFTER xray's init()
-// functions because our package imports xray (dependency order guarantee).
-//
-//go:linkname typeCreatorRegistry github.com/xtls/xray-core/common.typeCreatorRegistry
-var typeCreatorRegistry map[reflect.Type]common.ConfigCreator
-
-var origDispatcherFactory common.ConfigCreator
-
-// globalLimitDispatcher is set when the factory creates a LimitDispatcher.
+// globalLimitDispatcher is set when the dispatcher wrapper creates a LimitDispatcher.
 // The Xray kernel reads it to configure limits and get connections.
 var globalLimitDispatcher atomic.Pointer[LimitDispatcher]
 
 func init() {
-	configType := reflect.TypeOf((*xrayDispatcher.Config)(nil))
-	origDispatcherFactory = typeCreatorRegistry[configType]
-	typeCreatorRegistry[configType] = limitDispatcherFactory
-}
-
-func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{}, error) {
-	orig, err := origDispatcherFactory(ctx, config)
-	if err != nil {
-		return nil, err
-	}
-	inner, ok := orig.(routing.Dispatcher)
-	if !ok {
-		return orig, nil
-	}
-	ld := &LimitDispatcher{
-		inner:      orig,
-		innerDisp:  inner,
-		limitedIPs: make(map[string]map[string]int),
-	}
-	globalLimitDispatcher.Store(ld)
-	nlog.Core().Debug("xray: limit dispatcher installed")
-	return ld, nil
+	xrayCore.SetDispatcherWrapper(func(inner routing.Dispatcher) routing.Dispatcher {
+		ld := &LimitDispatcher{
+			inner:      inner,
+			innerDisp:  inner,
+			limitedIPs: make(map[string]map[string]int),
+		}
+		globalLimitDispatcher.Store(ld)
+		nlog.Core().Debug("xray: limit dispatcher installed")
+		return ld
+	})
 }
 
 // LimitDispatcher wraps xray's DefaultDispatcher to enforce per-user
@@ -102,7 +78,7 @@ func (ic *ipCounter) aliveIPs() map[string]bool {
 
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
-func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
@@ -122,7 +98,7 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 	return link, nil
 }
 
-func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
@@ -163,7 +139,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 // trackLink records connection lifecycle without mutating xray-core owned
 // transport primitives. This keeps mux/XUDP compatible while still allowing
 // the dispatcher to release device-limit state when the link closes.
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) {
+func (d *LimitDispatcher) trackLink(link *buf.Link, email, sourceIP string, isTCP bool) {
 	d.connCount.Add(1)
 
 	onClose := func() {
@@ -179,9 +155,7 @@ func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string
 	}
 }
 
-// ─── features.Feature (delegated) ───────────────────────────────────────────
-
-func (d *LimitDispatcher) Type() interface{} { return routing.DispatcherType() }
+// ─── common.Runnable (delegated) ────────────────────────────────────────────
 
 func (d *LimitDispatcher) Start() error {
 	if s, ok := d.inner.(interface{ Start() error }); ok {
