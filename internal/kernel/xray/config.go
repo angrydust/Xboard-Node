@@ -144,8 +144,15 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		}
 	}
 
-	// other top-level keys (policy, api, transport, etc.) — custom overrides,
-	// but we protect auto-generated inbounds, stats, log, routing, outbounds
+	// policy — deep-merge while keeping default stats flags intact
+	if customPolicy, ok := custom["policy"]; ok {
+		if customPolicyMap, ok := customPolicy.(map[string]any); ok {
+			mergeCustomXrayPolicy(cfg, customPolicyMap)
+		}
+	}
+
+	// other top-level keys (api, transport, etc.) — custom overrides,
+	// but we protect auto-generated inbounds, stats, log, routing, outbounds, policy
 	protected := map[string]bool{
 		"inbounds": true, "outbounds": true, "routing": true,
 		"dns": true, "log": true, "stats": true, "policy": true,
@@ -154,6 +161,62 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		if !protected[k] {
 			cfg[k] = v
 		}
+	}
+}
+
+func mergeCustomXrayPolicy(cfg M, customPolicy map[string]any) {
+	policy, ok := cfg["policy"].(M)
+	if !ok {
+		policy = M{}
+		cfg["policy"] = policy
+	}
+
+	if customLevels, ok := customPolicy["levels"].(map[string]any); ok {
+		levels, ok := policy["levels"].(M)
+		if !ok {
+			levels = M{}
+			policy["levels"] = levels
+		}
+		for lvl, raw := range customLevels {
+			customLvl, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			existing, ok := levels[lvl].(M)
+			if !ok {
+				existing = M{}
+				levels[lvl] = existing
+			}
+			for k, v := range customLvl {
+				if lvl == "0" && (k == "statsUserUplink" || k == "statsUserDownlink") {
+					continue
+				}
+				existing[k] = v
+			}
+		}
+	}
+
+	if customSystem, ok := customPolicy["system"].(map[string]any); ok {
+		system, ok := policy["system"].(M)
+		if !ok {
+			system = M{}
+			policy["system"] = system
+		}
+		for k, v := range customSystem {
+			switch k {
+			case "statsInboundUplink", "statsInboundDownlink", "statsOutboundUplink", "statsOutboundDownlink":
+				continue
+			default:
+				system[k] = v
+			}
+		}
+	}
+
+	for k, v := range customPolicy {
+		if k == "levels" || k == "system" {
+			continue
+		}
+		policy[k] = v
 	}
 }
 
@@ -207,6 +270,11 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		"listen":   listenAddr,
 		"port":     nc.ServerPort,
 		"protocol": nc.Protocol,
+		"sniffing": M{
+			"enabled":      true,
+			"destOverride": []string{"http", "tls", "quic"},
+			"routeOnly":    true,
+		},
 		"streamSettings": M{
 			"sockopt": M{
 				"reusePort": true,

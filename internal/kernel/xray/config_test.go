@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -570,5 +572,85 @@ func TestExtractECHServerKeys(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.expect)
 			}
 		})
+	}
+}
+
+func TestMergeCustomXrayPolicy_DeepMergePreservesStats(t *testing.T) {
+	tmp := t.TempDir()
+	customPath := filepath.Join(tmp, "xray.json")
+	customJSON := `{
+		"policy": {
+			"levels": {
+				"0": {
+					"bufferSize": 1024,
+					"connIdle": 600,
+					"statsUserUplink": false,
+					"statsUserDownlink": false
+				},
+				"1": {
+					"handshake": 8
+				}
+			},
+			"system": {
+				"statsInboundUplink": false,
+				"statsOutboundDownlink": false
+			}
+		}
+	}`
+	if err := os.WriteFile(customPath, []byte(customJSON), 0o600); err != nil {
+		t.Fatalf("write custom config: %v", err)
+	}
+
+	nc := panel.NodeConfig{Protocol: "vmess", ServerPort: 10086}
+	kcfg := config.KernelConfig{
+		Type:         "xray",
+		LogLevel:     "warn",
+		CustomConfig: customPath,
+	}
+	cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+
+	policy := cfg["policy"].(M)
+	levels := policy["levels"].(M)
+	level0 := levels["0"].(M)
+
+	if got := level0["bufferSize"]; got != float64(1024) {
+		t.Errorf("level 0 bufferSize = %v, want 1024", got)
+	}
+	if got := level0["connIdle"]; got != float64(600) {
+		t.Errorf("level 0 connIdle = %v, want 600", got)
+	}
+	if level0["statsUserUplink"] != true || level0["statsUserDownlink"] != true {
+		t.Errorf("expected level 0 stats flags to stay true, got %+v", level0)
+	}
+
+	level1, ok := levels["1"].(M)
+	if !ok || level1["handshake"] != float64(8) {
+		t.Errorf("expected level 1 handshake=8, got %+v", levels["1"])
+	}
+
+	system := policy["system"].(M)
+	if system["statsInboundUplink"] != true || system["statsOutboundDownlink"] != true {
+		t.Errorf("expected system stats flags to stay true, got %+v", system)
+	}
+}
+
+func TestBuildInbound_EnablesSniffingRouteOnly(t *testing.T) {
+	nc := panel.NodeConfig{Protocol: "vmess", ServerPort: 10086}
+	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+
+	inbounds := cfg["inbounds"].([]M)
+	sniffing, ok := inbounds[0]["sniffing"].(M)
+	if !ok {
+		t.Fatalf("expected sniffing block in inbound, got %+v", inbounds[0])
+	}
+	if sniffing["enabled"] != true {
+		t.Errorf("sniffing.enabled = %v, want true", sniffing["enabled"])
+	}
+	if sniffing["routeOnly"] != true {
+		t.Errorf("sniffing.routeOnly = %v, want true", sniffing["routeOnly"])
+	}
+	dest, ok := sniffing["destOverride"].([]string)
+	if !ok || len(dest) != 3 || dest[0] != "http" || dest[1] != "tls" || dest[2] != "quic" {
+		t.Errorf("sniffing.destOverride = %#v, want [http tls quic]", sniffing["destOverride"])
 	}
 }
