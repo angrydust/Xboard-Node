@@ -607,7 +607,7 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("instance is nil")
 	}
 
-	inboundMgr := x.instance.InboundManager()
+	inboundMgr := x.instance.Inbound
 	if inboundMgr == nil {
 		return nil, fmt.Errorf("inbound manager not available")
 	}
@@ -617,7 +617,7 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("get handler %q: %w", x.inboundTag, err)
 	}
 
-	um, ok := handler.GetInbound().(xrayProxy.UserManager)
+	um, ok := handler.Proxy.(xrayProxy.UserManager)
 	if !ok {
 		return nil, fmt.Errorf("protocol %q does not support UserManager", x.protocol)
 	}
@@ -782,7 +782,7 @@ func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher, inboundTag string) {
 	// Stop accepting new connections on the old inbound immediately so all new
 	// traffic routes to the replacement instance while active streams drain.
 	if inboundTag != "" {
-		if mgr := inst.InboundManager(); mgr != nil {
+		if mgr := inst.Inbound; mgr != nil {
 			_ = mgr.RemoveHandler(context.Background(), inboundTag)
 		}
 	}
@@ -826,7 +826,7 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 // when LimitDispatcher is not available. Returns per-user cumulative traffic.
 // Must be called with x.mu held.
 func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	mgr := x.instance.Stats()
+	mgr := x.instance.Stats
 	if mgr == nil {
 		return nil, nil
 	}
@@ -868,7 +868,7 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 	if inst == nil {
 		return
 	}
-	bm := inst.Bandwidth()
+	bm := inst.Bandwidth
 	if bm == nil {
 		return
 	}

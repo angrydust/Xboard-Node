@@ -70,7 +70,7 @@ func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatche
 	x.users = users
 	x.cumTraffic = make(map[int][2]int64)
 	x.running.Store(true)
-	return x, inst.Stats()
+	return x, inst.Stats
 }
 
 func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
@@ -197,7 +197,7 @@ func TestXrayCapabilities(t *testing.T) {
 
 func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 	inst := newTestXrayInstance(t)
-	bm := inst.Bandwidth()
+	bm := inst.Bandwidth
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.updateBandwidthLimits([]model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}})
@@ -210,7 +210,7 @@ func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 
 func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	inst := newTestXrayInstance(t)
-	bm := inst.Bandwidth()
+	bm := inst.Bandwidth
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}}
@@ -230,7 +230,7 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 
 func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 	inst := newTestXrayInstance(t)
-	bm := inst.Bandwidth()
+	bm := inst.Bandwidth
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.users = []model.UserSpec{{ID: 2, UUID: "uuid-2", SpeedLimit: 16}}
@@ -245,7 +245,7 @@ func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	ld := newTestDispatcher()
 	inst := newTestXrayInstance(t)
-	bm := inst.Bandwidth()
+	bm := inst.Bandwidth
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 1, SpeedLimit: 8}}
@@ -267,7 +267,7 @@ func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 
 func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = new(xrayCore.Instance)
+	x.instance = newTestXrayInstance(t)
 	ld := newTestDispatcher()
 	x.limitDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
