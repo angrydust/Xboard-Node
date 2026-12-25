@@ -505,17 +505,21 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 		},
 	}
 
-	if nc.UpMbps > 0 || nc.DownMbps > 0 {
-		quicParams := M{}
-		if nc.UpMbps > 0 {
-			quicParams["brutalUp"] = fmt.Sprintf("%d mbps", nc.UpMbps)
-		}
-		if nc.DownMbps > 0 {
-			quicParams["brutalDown"] = fmt.Sprintf("%d mbps", nc.DownMbps)
-		}
-		ss["finalMask"] = M{
-			"quicParams": quicParams,
-		}
+	quicParams := M{
+		"bbrProfile":                  "aggressive",
+		"initStreamReceiveWindow":     16 * 1024 * 1024,
+		"maxStreamReceiveWindow":      16 * 1024 * 1024,
+		"initConnectionReceiveWindow": 32 * 1024 * 1024,
+		"maxConnectionReceiveWindow":  32 * 1024 * 1024,
+	}
+	if nc.UpMbps > 0 {
+		quicParams["brutalUp"] = fmt.Sprintf("%d mbps", nc.UpMbps)
+	}
+	if nc.DownMbps > 0 {
+		quicParams["brutalDown"] = fmt.Sprintf("%d mbps", nc.DownMbps)
+	}
+	ss["finalMask"] = M{
+		"quicParams": quicParams,
 	}
 
 	if tc.HasCert() {

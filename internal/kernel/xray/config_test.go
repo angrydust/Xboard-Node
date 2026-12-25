@@ -654,3 +654,45 @@ func TestBuildInbound_EnablesSniffingRouteOnly(t *testing.T) {
 		t.Errorf("sniffing.destOverride = %#v, want [http tls quic]", sniffing["destOverride"])
 	}
 }
+
+func TestBuildHysteria_QuicParamsAggressiveBBRAndWindows(t *testing.T) {
+	t.Run("without bandwidth limits", func(t *testing.T) {
+		nc := panel.NodeConfig{Protocol: "hysteria", ServerPort: 8443, Version: 2}
+		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		ib := cfg["inbounds"].([]M)[0]
+		ss := ib["streamSettings"].(M)
+		fm := ss["finalMask"].(M)
+		qp := fm["quicParams"].(M)
+
+		if qp["bbrProfile"] != "aggressive" {
+			t.Errorf("bbrProfile = %v, want aggressive", qp["bbrProfile"])
+		}
+		if qp["initStreamReceiveWindow"] != 16*1024*1024 || qp["maxStreamReceiveWindow"] != 16*1024*1024 {
+			t.Errorf("unexpected stream receive window: %+v", qp)
+		}
+		if qp["initConnectionReceiveWindow"] != 32*1024*1024 || qp["maxConnectionReceiveWindow"] != 32*1024*1024 {
+			t.Errorf("unexpected connection receive window: %+v", qp)
+		}
+		if _, exists := qp["brutalUp"]; exists {
+			t.Errorf("expected no brutalUp when UpMbps=0, got %v", qp["brutalUp"])
+		}
+		if _, exists := qp["brutalDown"]; exists {
+			t.Errorf("expected no brutalDown when DownMbps=0, got %v", qp["brutalDown"])
+		}
+	})
+
+	t.Run("with bandwidth limits", func(t *testing.T) {
+		nc := panel.NodeConfig{Protocol: "hysteria", ServerPort: 8443, Version: 2, UpMbps: 3000, DownMbps: 3000}
+		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+		ib := cfg["inbounds"].([]M)[0]
+		ss := ib["streamSettings"].(M)
+		qp := ss["finalMask"].(M)["quicParams"].(M)
+
+		if qp["bbrProfile"] != "aggressive" {
+			t.Errorf("bbrProfile = %v, want aggressive", qp["bbrProfile"])
+		}
+		if qp["brutalUp"] != "3000 mbps" || qp["brutalDown"] != "3000 mbps" {
+			t.Errorf("unexpected brutal bandwidth: up=%v down=%v", qp["brutalUp"], qp["brutalDown"])
+		}
+	})
+}
