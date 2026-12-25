@@ -114,6 +114,7 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 //   - outbounds: custom entries appended
 //   - routing.rules: custom rules prepended (matched first)
 //   - policy, api: custom deep-merges
+//   - quicParams: merged into hysteria inbound streamSettings.finalMask.quicParams (not kept at top-level)
 //   - inbounds: NOT merged (panel-managed, authoritative)
 func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
@@ -151,15 +152,49 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		}
 	}
 
+	// quicParams — merge optional overrides into hysteria inbound finalMask.quicParams
+	if customQuic, ok := custom["quicParams"]; ok {
+		if customQuicMap, ok := customQuic.(map[string]any); ok {
+			mergeCustomXrayQuicParams(cfg, customQuicMap)
+		}
+	}
+
 	// other top-level keys (api, transport, etc.) — custom overrides,
-	// but we protect auto-generated inbounds, stats, log, routing, outbounds, policy
+	// but we protect auto-generated inbounds, stats, log, routing, outbounds, policy, quicParams
 	protected := map[string]bool{
 		"inbounds": true, "outbounds": true, "routing": true,
 		"dns": true, "log": true, "stats": true, "policy": true,
+		"quicParams": true,
 	}
 	for k, v := range custom {
 		if !protected[k] {
 			cfg[k] = v
+		}
+	}
+}
+
+func mergeCustomXrayQuicParams(cfg M, customQuic map[string]any) {
+	inbounds, ok := cfg["inbounds"].([]M)
+	if !ok {
+		return
+	}
+	for _, ib := range inbounds {
+		ss, ok := ib["streamSettings"].(M)
+		if !ok || ss["network"] != "hysteria" {
+			continue
+		}
+		fm, ok := ss["finalMask"].(M)
+		if !ok {
+			fm = M{}
+			ss["finalMask"] = fm
+		}
+		qp, ok := fm["quicParams"].(M)
+		if !ok {
+			qp = M{}
+			fm["quicParams"] = qp
+		}
+		for k, v := range customQuic {
+			qp[k] = v
 		}
 	}
 }
@@ -506,11 +541,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 	}
 
 	quicParams := M{
-		"bbrProfile":                  "aggressive",
-		"initStreamReceiveWindow":     16 * 1024 * 1024,
-		"maxStreamReceiveWindow":      16 * 1024 * 1024,
-		"initConnectionReceiveWindow": 32 * 1024 * 1024,
-		"maxConnectionReceiveWindow":  32 * 1024 * 1024,
+		"bbrProfile": "aggressive",
 	}
 	if nc.UpMbps > 0 {
 		quicParams["brutalUp"] = fmt.Sprintf("%d mbps", nc.UpMbps)

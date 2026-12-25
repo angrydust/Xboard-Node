@@ -655,34 +655,9 @@ func TestBuildInbound_EnablesSniffingRouteOnly(t *testing.T) {
 	}
 }
 
-func TestBuildHysteria_QuicParamsAggressiveBBRAndWindows(t *testing.T) {
-	t.Run("without bandwidth limits", func(t *testing.T) {
+func TestBuildHysteria_QuicParamsDefaultsAndCustomOverride(t *testing.T) {
+	t.Run("defaults use aggressive BBR and xray default windows", func(t *testing.T) {
 		nc := panel.NodeConfig{Protocol: "hysteria", ServerPort: 8443, Version: 2}
-		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-		ib := cfg["inbounds"].([]M)[0]
-		ss := ib["streamSettings"].(M)
-		fm := ss["finalMask"].(M)
-		qp := fm["quicParams"].(M)
-
-		if qp["bbrProfile"] != "aggressive" {
-			t.Errorf("bbrProfile = %v, want aggressive", qp["bbrProfile"])
-		}
-		if qp["initStreamReceiveWindow"] != 16*1024*1024 || qp["maxStreamReceiveWindow"] != 16*1024*1024 {
-			t.Errorf("unexpected stream receive window: %+v", qp)
-		}
-		if qp["initConnectionReceiveWindow"] != 32*1024*1024 || qp["maxConnectionReceiveWindow"] != 32*1024*1024 {
-			t.Errorf("unexpected connection receive window: %+v", qp)
-		}
-		if _, exists := qp["brutalUp"]; exists {
-			t.Errorf("expected no brutalUp when UpMbps=0, got %v", qp["brutalUp"])
-		}
-		if _, exists := qp["brutalDown"]; exists {
-			t.Errorf("expected no brutalDown when DownMbps=0, got %v", qp["brutalDown"])
-		}
-	})
-
-	t.Run("with bandwidth limits", func(t *testing.T) {
-		nc := panel.NodeConfig{Protocol: "hysteria", ServerPort: 8443, Version: 2, UpMbps: 3000, DownMbps: 3000}
 		cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
 		ib := cfg["inbounds"].([]M)[0]
 		ss := ib["streamSettings"].(M)
@@ -691,8 +666,73 @@ func TestBuildHysteria_QuicParamsAggressiveBBRAndWindows(t *testing.T) {
 		if qp["bbrProfile"] != "aggressive" {
 			t.Errorf("bbrProfile = %v, want aggressive", qp["bbrProfile"])
 		}
+		for _, k := range []string{
+			"initStreamReceiveWindow", "maxStreamReceiveWindow",
+			"initConnectionReceiveWindow", "maxConnectionReceiveWindow",
+			"brutalUp", "brutalDown",
+		} {
+			if _, exists := qp[k]; exists {
+				t.Errorf("expected %s to be omitted by default, got %v", k, qp[k])
+			}
+		}
+	})
+
+	t.Run("custom xray.json quicParams merges into hysteria inbound without leaking to root", func(t *testing.T) {
+		tmp := t.TempDir()
+		customPath := filepath.Join(tmp, "xray.json")
+		customJSON := `{
+			"quicParams": {
+				"bbrProfile": "standard",
+				"brutalDisableLossCompensation": true,
+				"initStreamReceiveWindow": 16777216,
+				"maxStreamReceiveWindow": 16777216,
+				"initConnectionReceiveWindow": 33554432,
+				"maxConnectionReceiveWindow": 33554432
+			}
+		}`
+		if err := os.WriteFile(customPath, []byte(customJSON), 0o600); err != nil {
+			t.Fatalf("write custom config: %v", err)
+		}
+
+		nc := panel.NodeConfig{Protocol: "hysteria", ServerPort: 8443, Version: 2, UpMbps: 3000, DownMbps: 3000}
+		kcfg := config.KernelConfig{Type: "xray", LogLevel: "warn", CustomConfig: customPath}
+		cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+
+		if _, leaked := cfg["quicParams"]; leaked {
+			t.Fatalf("quicParams should not remain at top-level xray config")
+		}
+		qp := cfg["inbounds"].([]M)[0]["streamSettings"].(M)["finalMask"].(M)["quicParams"].(M)
+		if qp["bbrProfile"] != "standard" {
+			t.Errorf("bbrProfile = %v, want standard", qp["bbrProfile"])
+		}
+		if qp["brutalDisableLossCompensation"] != true {
+			t.Errorf("brutalDisableLossCompensation = %v, want true", qp["brutalDisableLossCompensation"])
+		}
+		if qp["initStreamReceiveWindow"] != float64(16777216) || qp["maxConnectionReceiveWindow"] != float64(33554432) {
+			t.Errorf("unexpected custom quic windows: %+v", qp)
+		}
 		if qp["brutalUp"] != "3000 mbps" || qp["brutalDown"] != "3000 mbps" {
-			t.Errorf("unexpected brutal bandwidth: up=%v down=%v", qp["brutalUp"], qp["brutalDown"])
+			t.Errorf("expected panel brutal bandwidth preserved, got up=%v down=%v", qp["brutalUp"], qp["brutalDown"])
+		}
+	})
+
+	t.Run("custom xray.json quicParams ignored safely on non-hysteria inbound", func(t *testing.T) {
+		tmp := t.TempDir()
+		customPath := filepath.Join(tmp, "xray.json")
+		if err := os.WriteFile(customPath, []byte(`{"quicParams":{"initStreamReceiveWindow":16777216}}`), 0o600); err != nil {
+			t.Fatalf("write custom config: %v", err)
+		}
+
+		nc := panel.NodeConfig{Protocol: "vmess", ServerPort: 10086}
+		kcfg := config.KernelConfig{Type: "xray", LogLevel: "warn", CustomConfig: customPath}
+		cfg := buildConfig(kcfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+
+		if _, leaked := cfg["quicParams"]; leaked {
+			t.Fatalf("quicParams should not remain at top-level for vmess config")
+		}
+		ss := cfg["inbounds"].([]M)[0]["streamSettings"].(M)
+		if _, exists := ss["finalMask"]; exists {
+			t.Fatalf("expected no finalMask injected into vmess inbound, got %+v", ss["finalMask"])
 		}
 	})
 }
