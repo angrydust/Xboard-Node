@@ -26,6 +26,17 @@ func TestValidateCustomOutbounds(t *testing.T) {
 			kernel:    "xray",
 		},
 		{
+			name:      "valid masque outbound for xray",
+			outbounds: []OutboundConfig{{Tag: "warp-masque", Protocol: "masque", Settings: map[string]any{"address": "162.159.198.1", "port": 443}}},
+			kernel:    "xray",
+		},
+		{
+			name:      "unsupported masque outbound for singbox",
+			outbounds: []OutboundConfig{{Tag: "warp-masque", Protocol: "masque", Settings: map[string]any{"address": "162.159.198.1", "port": 443}}},
+			kernel:    "singbox",
+			wantErr:   `custom_outbounds[0].protocol "masque" is not supported by kernel "singbox"`,
+		},
+		{
 			name:      "missing tag",
 			outbounds: []OutboundConfig{{Protocol: "socks", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}}},
 			wantErr:   "custom_outbounds[0].tag is required",

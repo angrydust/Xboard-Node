@@ -11,6 +11,7 @@ func OutboundSupportMatrix() map[string]KernelOutboundSupport {
 				"socks",
 				"http",
 				"wireguard",
+				"masque",
 			},
 			Features: []string{
 				"tag",
